@@ -111,36 +111,51 @@ void sysroot_load_conf(void) {
     syscall1(SYS_close, fd);
     if (n <= 0) return;
     buf[n] = '\0';
+
+    /* Parse POR LINEAS ("key = value"). El tokenizador anterior partia por
+       espacios y buscaba el '=' dentro de cada token, asi que la sintaxis
+       documentada (con espacios alrededor del '=') se ignoraba en silencio:
+       `log_level = 3`, `library_path = ...` y `proxy = ...` quedaban sin
+       efecto. Solo `strict` (token suelto) funcionaba, lo que enmascaraba
+       el fallo. Ahora se acepta tanto "key=value" como "key = value". */
     long p = 0;
     while (p < n) {
-        if (buf[p] == '#') {               /* comment to end of line */
-            while (p < n && buf[p] != '\n') p++;
-            continue;
-        }
-        if (buf[p] == ' ' || buf[p] == '\t' ||
-            buf[p] == '\n' || buf[p] == '\r') { p++; continue; }
-        long start = p;
-        while (p < n && buf[p] != ' ' && buf[p] != '\t' &&
-               buf[p] != '\n' && buf[p] != '\r') p++;
-        long tlen = p - start;
+        long ls = p;
+        while (p < n && buf[p] != '\n') p++;
+        long le = p;                     /* fin de linea (exclusivo) */
+        if (p < n) p++;                  /* saltar '\n' */
+
+        while (ls < le && (buf[ls] == ' ' || buf[ls] == '\t' || buf[ls] == '\r')) ls++;
+        while (le > ls && (buf[le - 1] == ' ' || buf[le - 1] == '\t' || buf[le - 1] == '\r')) le--;
+        if (ls >= le) continue;          /* linea vacia */
+        if (buf[ls] == '#') continue;    /* comentario */
+
+        long len = le - ls;
+        if (conf_token_is(buf + ls, len, "strict")) { g_conf_strict = 1; continue; }
+
         long eq = -1;
-        for (long i = 0; i < tlen; i++)
-            if (buf[start + i] == '=') { eq = i; break; }
-        if (eq < 0) {
-            if (conf_token_is(buf + start, tlen, "strict")) g_conf_strict = 1;
-            continue;
-        }
-        long klen = eq, vlen = tlen - eq - 1;
-        const char *val = buf + start + eq + 1;
-        if (conf_token_is(buf + start, klen, "library_path") &&
+        for (long i = 0; i < len; i++)
+            if (buf[ls + i] == '=') { eq = i; break; }
+        if (eq < 0) continue;            /* linea sin '=': se ignora */
+
+        long ks = ls, ke = ls + eq;
+        while (ke > ks && (buf[ke - 1] == ' ' || buf[ke - 1] == '\t')) ke--;
+        long vs = ls + eq + 1, ve = le;
+        while (vs < ve && (buf[vs] == ' ' || buf[vs] == '\t')) vs++;
+        while (ve > vs && (buf[ve - 1] == ' ' || buf[ve - 1] == '\t')) ve--;
+        long klen = ke - ks, vlen = ve - vs;
+        if (klen <= 0) continue;
+        const char *val = buf + vs;
+
+        if (conf_token_is(buf + ks, klen, "library_path") &&
             vlen > 0 && vlen < (long)sizeof(g_conf_libpath)) {
             for (long i = 0; i < vlen; i++) g_conf_libpath[i] = val[i];
             g_conf_libpath[vlen] = '\0';
-        } else if (conf_token_is(buf + start, klen, "proxy") &&
+        } else if (conf_token_is(buf + ks, klen, "proxy") &&
                    vlen > 0 && vlen < (long)sizeof(g_conf_proxy)) {
             for (long i = 0; i < vlen; i++) g_conf_proxy[i] = val[i];
             g_conf_proxy[vlen] = '\0';
-        } else if (conf_token_is(buf + start, klen, "log_level") &&
+        } else if (conf_token_is(buf + ks, klen, "log_level") &&
                    vlen == 1 && val[0] >= '0' && val[0] <= '3') {
             g_conf_log_level = val[0] - '0';
         }
@@ -151,6 +166,37 @@ int         sysroot_conf_strict(void)    { return g_conf_strict; }
 int         sysroot_conf_log_level(void) { return g_conf_log_level; }
 const char *sysroot_conf_libpath(void)   { return g_conf_libpath; }
 const char *sysroot_conf_proxy(void)     { return g_conf_proxy; }
+
+/* Sanidad minima del core del sysroot. Sin libc.so.6 ni el loader glibc no
+   existe NINGUN camino de ejecucion posible (ni la copia con PT_INTERP ni
+   el loader como principal): ambos execve acabarian en ENOENT. Se comprueba
+   antes de crear copias para dar un error intuitivo en vez de dos lineas
+   cripticas. Detecta ademas la firma tipica de un sysroot musl (loader
+   ld-musl-* o un libc.so ELF con el soname musl) para explicar la causa. */
+int sysroot_glibc_sanity(void) {
+    const char *libc6       = NEO_SYSROOT "/usr/lib/libc.so.6";
+    const char *musl_loader = NEO_SYSROOT "/usr/lib/ld-musl-x86_64.so.1";
+    const char *libc_so     = NEO_SYSROOT "/usr/lib/libc.so";
+    int have_libc   = file_exists(libc6) && is_elf(libc6);
+    int have_loader = file_exists(REAL_LOADER) && is_elf(REAL_LOADER);
+    if (have_libc && have_loader) return 1;
+
+    print_flush();
+    print_err("[ERROR] El sysroot no es glibc (o esta incompleto): " NEO_SYSROOT "\n");
+    print_err("[ERROR] Parece un userland musl o una instalacion a medias; sin glibc\n");
+    print_err("[ERROR] las aplicaciones glibc no pueden arrancar.\n");
+    if (!have_loader)
+        print_err("[ERROR]   falta el loader glibc: " REAL_LOADER "\n");
+    if (!have_libc)
+        print_err("[ERROR]   falta libc glibc:      " NEO_SYSROOT "/usr/lib/libc.so.6\n");
+    if (file_exists(musl_loader))
+        print_err("[ERROR]   encontrado loader musl: " NEO_SYSROOT "/usr/lib/ld-musl-x86_64.so.1\n");
+    else if (file_exists(libc_so) && is_elf(libc_so))
+        print_err("[ERROR]   encontrado libc.so ELF (soname musl) en " NEO_SYSROOT "/usr/lib\n");
+    print_err("[ERROR] Repuebla el sysroot con builds glibc (revisa el repo de nhopkg\n");
+    print_err("[ERROR] y el bind-mount) y vuelve a intentarlo.\n");
+    return 0;
+}
 
 /* ------------------------------------------------------------------ */
 /*  Directorios extra de librerias                                      */
@@ -449,6 +495,18 @@ static int create_shadow_copy(const char *file, char names[][256],
     return 1;
 }
 
+/* 1 si `path` (ELF dinamico) declara NEEDED "libc.so", el soname de musl.
+   Un build glibc depende de "libc.so.6"; que una lib del sysroot pida
+   "libc.so" significa que es musl y cargarla bajo glibc mezclaria dos libcs
+   (el SIGSEGV de strtod_l que ya documenta el repo). */
+static int lib_links_musl_libc(const char *path) {
+    static char abi_names[MAX_NAMES][256];
+    int n = get_needed_names(path, abi_names, MAX_NAMES, 0, 0);
+    for (int i = 0; i < n; i++)
+        if (my_strcmp(abi_names[i], "libc.so") == 0) return 1;
+    return 0;
+}
+
 /* Transitive-closure NEEDED coverage guard. Walks the dependency tree:
    for every shared library resolvable inside the sysroot (bin_dir +
    glibc dirs) it also inspects that library's own DT_NEEDED, so a missing
@@ -545,6 +603,19 @@ static int scan_missing_libs(const char *top_path, const char *bin_dir) {
             if (visited_n < MAX_VISITED) {
                 for (int c = 0; c <= slen; c++) visited[visited_n][c] = soname[c];
                 visited_n++;
+            }
+
+            /* ABI: la lib existe en el sysroot, pero puede ser un build MUSL
+               (soname libc.so). El loader glibc no puede mezclarla: se trata
+               como faltante (y en strict la app falla limpio). */
+            if (lib_links_musl_libc(resolved)) {
+                missing++;
+                print_msg("[ADV] Libreria musl dentro del sysroot glibc: ");
+                print_msg(soname);
+                print_msg(" (");
+                print_msg(resolved);
+                print_msg(")\n");
+                continue;
             }
 
             /* Resolves inside the sysroot: inspect its own NEEDED too. */

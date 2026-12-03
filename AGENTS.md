@@ -85,7 +85,12 @@ and glibc pipe protocols (nrld lines tokenized into `ld` args). Levels:
 prefix, buffered in `print_msg` (freestanding, line-buffered to fd 2); `print_out` is stdout
 for `--help` only; `print_err` is fd 2 always. Set per-process with `NRLD_DEBUG=<0-3>` (env),
 globally with `log_level = <0-3>` in `/etc/nrld.conf`, or with `--verbose`/`--quiet` when nrld
-is invoked directly. In user mode the interp-patched copy already prevents nrld re-entry on
+is invoked directly. The conf parser (`sysroot_load_conf`) works **per line** (`key = value`
+or `key=value`); the old space tokenizer never saw the `=` in the documented `key = value`
+form, so `log_level`, `library_path` and `proxy` were silently ignored and only the bare
+`strict` token took effect. `NRLCONF_PATH` is `#ifndef` so meson builds a `nrld-conf`
+variant pointing at a build-dir conf for the E2E. In user mode the interp-patched copy
+already prevents nrld re-entry on
 children re-exec (real loader interp), so the report's make/lto-wrapper failure no longer
 occurs even in the loader-as-main fallback — diagnostics just don't pollute the parent's
 captured stdout.
@@ -121,13 +126,34 @@ The host is **musl-based** (`/lib/ld-musl-x86-64.so.1`), `/usr/lib/glibc6/` is t
 - **Fix strategy:** place **glibc** builds of the entire GNOME stack in `/usr/lib/glibc6/usr/lib`. Verified precedence: glibc's loader searches `--library-path`/`LD_LIBRARY_PATH` **before** its compiled-in system path `/usr/lib`, so sysroot copies always win over musl ones.
 - **NOTE:** `--inhibit-rpath`/`--inhibit-cache` do **NOT** block the loader from falling back to its compiled-in `/usr/lib` when a lib is absent in the sysroot; a missing sysroot lib silently resolves to musl `/usr/lib`. Keeping musl out therefore requires a complete sysroot GUI stack, not loader flags.
 
+### Sysroot sanity check (must be a glibc userland, `sysroot_glibc_sanity`)
+
+`nrld` aborts before extracting an AppImage or creating any patched copy if the sysroot core is not glibc: `sysroot_glibc_sanity()` (in `sysroot_manager.c`, called from `executor.c` right after the conf/env is read) requires `NEO_SYSROOT/usr/lib/libc.so.6` and `REAL_LOADER` (`NEO_SYSROOT/usr/lib/ld-linux-x86-64.so.2`) to exist and be ELF. Without them **no** execution path can work (the interp-patched copy and the loader-as-main fallback both end in ENOENT), so this is a hard error even with `log_level = 0`, and `nrld` exits 1 without any `execve`.
+
+The message is deliberately explicit and names the likely cause, including the musl signature (`ld-musl-x86_64.so.1`, or an ELF `libc.so` — glibc-dev's `libc.so` is a text linker script, so it does not false-positive):
+
+```
+[ERROR] El sysroot no es glibc (o esta incompleto): /usr/lib/glibc6
+[ERROR] Parece un userland musl o una instalacion a medias; sin glibc
+[ERROR] las aplicaciones glibc no pueden arrancar.
+[ERROR]   falta el loader glibc: /usr/lib/glibc6/usr/lib/ld-linux-x86-64.so.2
+[ERROR]   falta libc glibc:      /usr/lib/glibc6/usr/lib/libc.so.6
+[ERROR]   encontrado loader musl: /usr/lib/glibc6/usr/lib/ld-musl-x86_64.so.1
+[ERROR] Repuebla el sysroot con builds glibc (revisa el repo de nhopkg
+[ERROR] y el bind-mount) y vuelve a intentarlo.
+```
+
+This was the real failure of `ai.opencode.desktop`: the sysroot had been bootstrapped from the host's **musl** nhopkg repo, so `libc.so.6`/`ld-linux-x86-64.so.2` were absent; the guard then printed `[OK]` (see next paragraph) and the run ended with two cryptic ENOENT lines (`execve de la copia falló` / `execve falló con código 2`). Repopulate by **replacing** the tree with glibc builds, never merging: the sonames collide (`libc.so`, `libm.so`, ...) and mixing both ABIs reproduces the two-libc crash.
+
 ### Pre-flight NEEDED coverage guard (in `sysroot_manager.c`)
 
-`nrld` parses the target ELF's `DT_NEEDED` sonames (via `PT_DYNAMIC`/`PT_LOAD` vaddr→offset mapping) and — since the guard is now **transitive** — also the `DT_NEEDED` of every library that resolves inside the sysroot (see "Transitive NEEDED guard" below), checking each is resolvable in `bin_dir` + the sysroot dirs. If a NEEDED lib is missing from the sysroot (so glibc would fall back to musl `/usr/lib` and mix ABIs):
+`nrld` parses the target ELF's `DT_NEEDED` sonames (via `PT_DYNAMIC`/`PT_LOAD` vaddr→offset mapping) and — since the guard is now **transitive** — also the `DT_NEEDED` of every library that resolves inside the sysroot (see "Transitive NEEDED guard" below), checking each is resolvable in `bin_dir` + the sysroot dirs. **Strings are read per offset** with `read_at` (≤256 B), not cached in a fixed `.dynstr` buffer: the old `str_buf[262144]` truncated the table, and in large binaries (Electron: `.dynstr` ≈858 KB, every NEEDED offset > 0x40000) **zero** names were parsed, so the guard reported a false `[OK] Todas las NEEDED`. If a NEEDED lib is missing from the sysroot (so glibc would fall back to musl `/usr/lib` and mix ABIs):
 - **Default:** prints an `[ADV]` warning naming the lib, but still runs (non-GUI binary baseline unaffected).
-- **Strict mode** (env `NEONATOX_STRICT_SYSROOT=1` **or** config file `/usr/lib/glibc6/etc/nrld.conf` containing `strict`): fails cleanly (exit 1) with a readable error before ever reaching the musl mixing — this is the intended "fail like a glibc system missing those libs" behavior. The config file lets plain `./firefox` be strict without an env prefix (nrld reads it via raw syscalls; `config_enforces_strict()` scans for the token).
+- **Strict mode** (env `NEONATOX_STRICT_SYSROOT=1` **or** the host config `NRLCONF_PATH`, default `/etc/nrld.conf`, containing `strict`): fails cleanly (exit 1) with a readable error before ever reaching the musl mixing — this is the intended "fail like a glibc system missing those libs" behavior. The config file lets plain `./firefox` be strict without an env prefix (nrld reads it via raw syscalls).
 
-**General-purpose intent:** Firefox is only the pilot app. The goal is running **any standalone glibc binary over musl** cleanly (Brave, AppImages, OpenShot, etc.). The sysroot currently ships only core glibc + libstdc++/libgcc_s; it is **missing even base third-party libs** (zlib, bz2, lzma, zstd, libffi, expat, openssl) and the entire GUI stack. So, in strict mode, any such app fails cleanly with a generic message ("Instala las librerias glibc faltantes en /usr/lib/glibc6/usr/lib") instead of a confusing SIGSEGV. To make apps actually RUN, populate the sysroot with glibc builds of the missing libs (base + per-app queue); sysroot wins over `/usr/lib` by library-path precedence.
+**ABI check of each resolved library:** existence alone is not enough — a "resolved" lib inside the sysroot can be a **musl** build (bootstrap from the musl repo left `libc.so`-based objects there). `lib_links_musl_libc()` reads its `DT_NEEDED`: if it declares `libc.so` (the musl soname; glibc builds depend on `libc.so.6`) the library is counted as missing and reported (`[ADV] Libreria musl dentro del sysroot glibc: <soname> (<path>)`), so strict mode fails cleanly instead of loading a second libc.
+
+**General-purpose intent:** Firefox is only the pilot app. The goal is running **any standalone glibc binary over musl** cleanly (Brave, AppImages, OpenShot, etc.). The sysroot currently ships only core glibc + libstdc++/libgcc_s; it is **missing even base third-party libs** (zlib, bz2, lzma, zstd, libffi, expat, openssl) and the entire GUI stack. So, in strict mode, any such app fails cleanly with a generic message ("Instala las librerias glibc faltantes (no builds musl) en <NEO_SYSROOT>/usr/lib") instead of a confusing SIGSEGV. To make apps actually RUN, populate the sysroot with glibc builds of the missing libs (base + per-app queue); sysroot wins over `/usr/lib` by library-path precedence.
 
 Verified: `locale` (all NEEDED in sysroot) clean; `needpango` (NEEDED `libpango-1.0.so.0`, musl-only) warns by default and clean-fails under strict mode.
 
@@ -146,7 +172,7 @@ The link-map scan keeps state across the scan: `found_bad` (verdict flag), `bad_
 
 **Fix:** the state lives in `struct scan_state` and is `__thread` (`static SCAN_TLS struct scan_state g_scan`). Per-thread verdict is identical (the link map only grows and the allowlist never changes) — verified live. `-DNRLD_SCAN_TLS=0` recompiles the state as plain globals: **only the TSan test uses it**, to reproduce the pre-fix race.
 - **Footprint:** the TLS block is `VERDICT_CACHE_MAX` (2048 → **512**) × `VERDICT_PATH_MAX` (320) + 4 KB = **164 KB per thread** of static TLS (`PT_TLS` 0x2900c). The cache does **not** avoid the link-map walk (`dl_iterate_phdr` runs on every scan); it only skips the `is_allowed_path` comparisons of already-verified objects. `-DNRLD_VERDICT_CACHE_MAX=0` drops the cache → 4 KB/thread, same verdict.
-- **Build:** the proxy is compiled with `-ftls-model=initial-exec` (direct TLS access, no `__tls_get_addr`). The proxy must stay **LD_PRELOAD-only**: `dlopen`ing a `.so` with initial-exec and a 164 KB TLS block exceeds glibc's static TLS surplus (512 B) → "cannot allocate memory in static TLS block".
+- **Build:** the proxy is compiled with `-ftls-model=initial-exec` (direct TLS access, no `__tls_get_addr`). The proxy must stay **LD_PRELOAD-only**: `dlopen`ing a `.so` with initial-exec and a 164 KB TLS block exceeds glibc's static TLS surplus (512 B) → "cannot allocate memory in static TLS block". **nrld itself needs no glibc to build** (freestanding). The proxy only needs one glibc-only type (`Lmid_t`), shimmed behind `#ifndef __GLIBC__` (`typedef long int Lmid_t`); the other structs it touches (ucontext/gregs, sigaction, dl_phdr_info) have the same x86-64 layout in both libcs and the runtime ABI is always glibc, so `meson setup` prefers `<glibc_sysroot>/usr/include` when present and otherwise **warns and builds with the host headers** (identical symbol interface, verified). `-Dglibc_include=<otro-arbol>/usr/include` selects another glibc tree's headers without changing the runtime `NEO_SYSROOT`.
 - **E2E (`test/tsan/`, meson test `tsan`):** 8 threads × 500 `dlopen("libm.so.6")` with `NEONATOX_STRICT_SYSROOT=1`. The script builds the proxy twice from the same source (globals vs TLS) with the **sysroot's glibc toolchain** (`/usr/lib/glibc6/usr/bin/gcc` 15.2.0 + `libtsan.so` — the musl host toolchain cannot build glibc+TSan binaries) and asserts: globals build → race reported; TLS build → no race and the harness completes; single-thread verdict unchanged (allowed inside the sysroot, rejected outside, same message).
   - **`symbolize=0` is mandatory there**: TSan's symbolizer `fork`s and deadlocks against the loader lock under concurrent `dlopen` (verified: run hangs). The script symbolizes the reported offsets offline with `addr2line`.
   - `test/tsan/tsan.supp` suppresses glibc's own noise (`_dl_find_object_update`, loader link-map updates from several threads).
@@ -166,4 +192,10 @@ The pre-flight guard was widened from the top binary's direct `DT_NEEDED` to a *
 - Hardening: `sysroot_add_extra_libdir()` and `append_lib_subdirs()` are now **bounded** (path copy ≤4096 B; the `LD_LIBRARY_PATH` buffers are 64 KB, `MAX_ARG_STRLEN`=128 KB). If a buffer would overflow, nrld stops appending and prints `[ERROR] buffer de rutas de librerias lleno...` — a truncated `LD_LIBRARY_PATH` is the same class of bug (a dir the loader will not see), so it must never be silent.
 
 **E2E (permanent regression case):** `test/run_tests.sh` case 8 uses the probe `need_multi` (`test/gen_probes.py`, `build_multi()`): 4 `DT_NEEDED` — `libc.so.6` + `libvdpau_trace.so.1` (`vdpau/`), `libgvfscommon.so` (`gvfs/`), `libcairo-fdr.so` (`cairo/`) → **3 distinct extra dirs**. With `nrld-lim2` (limit 2) the third does not fit → the case asserts the hard error + the missing-lib report + **no** `[OK] Todas las NEEDED` + rc≠0 in strict mode; with the real limit (64) the same probe must run rc=0. `meson` builds `nrld-lim2` as a second target (`install: false`) and passes it to the E2E as the optional 4th argument (the case is SKIPped if absent).
+
+### Regression cases for the sysroot/conf fixes (cases 9–11)
+
+- **Case 9 (`nrld-conf`, `-DNRLCONF_PATH=<build>/test-nrld.conf`):** writes `log_level = 3` → expects `[DEBUG]`; `log_level = 0` → no diagnostic; `strict` + `log_level = 2` → expects `[INFO] Modo estricto activado`. This locks the line-based conf parser (the old tokenizer failed every one of these).
+- **Case 10 (`need_far`):** a probe whose only `DT_NEEDED` sits at `.dynstr` offset `0x40101` (> 256 KB) and names a lib that does not exist. Asserts the name is parsed, reported as missing, **no** `[OK] Todas las NEEDED`, and rc≠0 under strict. This locks the per-offset string read.
+- **Case 11 (`nrld-nosys`, `-DNEO_SYSROOT=<build>/fake-sysroot`):** creates an empty fake sysroot with an `ld-musl-x86_64.so.1` marker. Asserts the `El sysroot no es glibc` message, that the missing glibc loader is named, that the musl signature is detected, that **no** `execve` is attempted, and rc≠0. This locks `sysroot_glibc_sanity()`.
 

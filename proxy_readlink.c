@@ -13,6 +13,19 @@
 #include <errno.h>
 #include <spawn.h>
 
+/* Compatibilidad de cabeceras.
+   nrld (el loader) NO necesita glibc para compilarse: es freestanding. Este
+   proxy si usa tipos GNU de libc, pero de todas las cabeceras glibc solo falta
+   `Lmid_t` en musl (glibc: `typedef long int Lmid_t;`). El resto de structs
+   que se tocan (ucontext_t/gregs, struct sigaction, dl_phdr_info) tienen el
+   mismo layout x86-64 en ambas libc, y el ABI real en runtime es SIEMPRE el de
+   glibc (el proxy se LD_PRELOADea en procesos glibc). Por eso se puede compilar
+   con las cabeceras del host cuando el sysroot aun no tiene glibc-dev, sin
+   cambiar el binario (que sigue apuntando a NEO_SYSROOT). */
+#ifndef __GLIBC__
+typedef long int Lmid_t;
+#endif
+
 /* Compile-time defaults (same knobs as nrld; Meson passes -D...). Overridable
    at runtime via NEONATOX_SYSROOT for the sysroot root. */
 #ifndef NEO_SYSROOT

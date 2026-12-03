@@ -430,7 +430,7 @@ def build(path, soname):
     return path
 
 
-def build_multi(path, sonames):
+def build_multi(path, sonames, far_pad=0):
     """ELF64 ET_EXEC con PT_INTERP y VARIOS DT_NEEDED (en orden).
 
     El orden de los DT_NEEDED importa: nrld los resuelve en ese orden, y cada
@@ -453,8 +453,12 @@ def build_multi(path, sonames):
     interp = b"/lib64/ld-linux-x86-64.so.2\0"
 
     # dynstr: "\0" + nombres separados por "\0"; el offset de cada nombre es
-    # el valor de su DT_NEEDED.
+    # el valor de su DT_NEEDED. `far_pad` mete relleno NUL delante para que
+    # los NEEDED caigan mas alla de un limite artificial (regresion del guard
+    # que cacheaba .dynstr en 256 KB: need_far pone el primero en 0x40101).
     dynstr = b"\0"
+    if far_pad > 0:
+        dynstr += b"\0" * far_pad
     needed_offs = []
     for sn in sonames:
         needed_offs.append(len(dynstr))
@@ -564,6 +568,11 @@ def main():
         "libgvfscommon.so",      # sysroot/usr/lib/gvfs
         "libcairo-fdr.so",       # sysroot/usr/lib/cairo
     ])
+    # need_far: un unico NEEDED con offset > 256 KB dentro de .dynstr, pidiendo
+    # una lib que no existe. Regresion del guard que truncaba .dynstr a 256 KB
+    # (en binarios grandes como Electron no parseaba NINGUN NEEDED y decia OK).
+    build_multi("%s/need_far" % outdir, ["libnrld-missing-far.so.1"],
+                far_pad=0x40100)
     glinterp = "/lib64/ld-linux-x86-64.so.2"
     build_simple("%s/exec_scrub" % outdir, glinterp, payload_exec_scrub(),
                  needed="libc.so.6", funcs=["execve"])

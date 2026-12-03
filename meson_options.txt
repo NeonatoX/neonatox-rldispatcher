@@ -1,5 +1,7 @@
 option('glibc_sysroot', type: 'string', value: '/usr/lib/glibc6',
     description: 'Raiz del arbol glibc aislado (default de build; nrld NO lo hace configurable en runtime por diseno)')
+option('glibc_include', type: 'string', value: '',
+    description: 'Cabeceras glibc para compilar el proxy (default: <glibc_sysroot>/usr/include). Permite compilar aunque el sysroot aun no este poblado, usando otro arbol glibc')
 option('neonatox_dir', type: 'string', value: '/usr/lib/neonatox',
     description: 'Directorio HOST donde se instalan nrld y libnrld-proxy.so (no va al sysroot)')
 option('interp_path', type: 'string', value: '/lib64/ld-linux-x86-64.so.2',

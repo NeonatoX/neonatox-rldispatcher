@@ -15,8 +15,12 @@
 /* ================================================================== */
 
 /* Fichero de configuracion de nrld (instalado en el HOST, no en el
-   sysroot, para que pueda apuntar a cualquier sysroot/proxy). */
+   sysroot, para que pueda apuntar a cualquier sysroot/proxy). Se puede
+   pisar en compilacion (-DNRLCONF_PATH=...): el E2E usa una copia para
+   ejercitar el parser sin tocar /etc. */
+#ifndef NRLCONF_PATH
 #define NRLCONF_PATH "/etc/nrld.conf"
+#endif
 
 /* Config (/etc/nrld.conf) */
 void        sysroot_load_conf(void);
@@ -24,6 +28,13 @@ int         sysroot_conf_strict(void);
 int         sysroot_conf_log_level(void);
 const char *sysroot_conf_libpath(void);
 const char *sysroot_conf_proxy(void);
+
+/* Sanidad del core del sysroot: 1 si existen libc.so.6 y el loader glibc
+   (ambos ELF). Si no, imprime un [ERROR] intuitivo (senalando si el
+   sysroot parece musl) y devuelve 0: sin loader ningun camino de
+   ejecucion (copia con PT_INTERP ni loader como principal) puede
+   funcionar. */
+int         sysroot_glibc_sanity(void);
 
 /* Resolucion de sonames. Devuelve 1 y rellena `out` con la ruta resuelta. */
 int resolve_lib_path(const char *soname, const char *lib_root, char *out);

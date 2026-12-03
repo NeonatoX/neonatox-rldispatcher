@@ -1,16 +1,21 @@
 #!/bin/bash
 # E2E tests for nrld (neonatox-RLDispatcher).
-# Usage: run_tests.sh <nrld> <proxy> <srcdir> [nrld-lim2]
-#   nrld-lim2: nrld compilado con -DMAX_EXTRA_DIRS=2 (variante de meson,
-#   install:false). Sirve para el caso 8: agotar el limite de dirs extra.
+# Usage: run_tests.sh <nrld> <proxy> <srcdir> [nrld-lim2] [nrld-conf] \
+#                     [conf-path] [nrld-nosys] [nosys-root]
+#   nrld-lim2:  nrld compilado con -DMAX_EXTRA_DIRS=2 (variante de meson,
+#               install:false). Caso 8: agotar el limite de dirs extra.
+#   nrld-conf:  nrld compilado con -DNRLCONF_PATH=<conf-path>. Caso 9.
+#   nrld-nosys: nrld compilado con -DNEO_SYSROOT=<nosys-root> (vacio). Caso 11.
 set -u
 
-if [ $# -lt 3 ] || [ $# -gt 4 ]; then
-    echo "uso: $0 <nrld> <proxy> <srcdir> [nrld-lim2]" >&2
+if [ $# -lt 3 ] || [ $# -gt 8 ]; then
+    echo "uso: $0 <nrld> <proxy> <srcdir> [nrld-lim2] [nrld-conf] [conf-path] [nrld-nosys] [nosys-root]" >&2
     exit 2
 fi
 
-NR="$1"; PROXY="$2"; SRCDIR="$3"; NR_LIM2="${4:-}"
+NR="$1"; PROXY="$2"; SRCDIR="$3"
+NR_LIM2="${4:-}"; NR_CONF="${5:-}"; CONF_PATH="${6:-}"
+NR_NOSYS="${7:-}"; NOSYS_ROOT="${8:-}"
 
 if ! command -v python3 >/dev/null 2>&1; then
     echo "SKIP: python3 requerido para generar los probes"
@@ -135,6 +140,92 @@ if [ -n "$NR_LIM2" ] && [ -x "$NR_LIM2" ]; then
     echo "ok 8: limite agotado -> [ERROR] g_extra_libdirs lleno + lib faltante; con limite 64 corre rc=0"
 else
     echo "SKIP 8: falta el nrld con MAX_EXTRA_DIRS=2 (4to argumento)"
+fi
+
+# --- 9. parser de /etc/nrld.conf: "key = value" con espacios.
+#     Regresion real: el tokenizador por espacios no veia el '=' dentro del
+#     token, asi que log_level = 3 (y library_path/proxy) se ignoraban en
+#     silencio y solo funcionaba el token suelto "strict".
+if [ -n "$NR_CONF" ] && [ -n "$CONF_PATH" ]; then
+    printf 'log_level = 3\n' > "$CONF_PATH"
+    out=$("$NR_CONF" "$WORK/need_vdpau" 2>&1)
+    echo "$out" | grep -q "Starting RLDispatcher" \
+        || fail "9: 'log_level = 3' (con espacios) deberia activar [DEBUG]"
+
+    printf 'log_level = 0\n' > "$CONF_PATH"
+    out=$("$NR_CONF" "$WORK/need_vdpau" 2>&1)
+    if echo "$out" | grep -q "Starting RLDispatcher"; then
+        fail "9: 'log_level = 0' deberia silenciar el diagnostico"
+    fi
+
+    printf 'strict\nlog_level = 2\n' > "$CONF_PATH"
+    out=$("$NR_CONF" "$WORK/need_vdpau" 2>&1)
+    echo "$out" | grep -q "Modo estricto activado" \
+        || fail "9: 'strict' y 'log_level = 2' deberian aplicarse"
+
+    rm -f "$CONF_PATH"
+    echo "ok 9: conf acepta 'key = value' (log_level 3/0, strict)"
+else
+    echo "SKIP 9: falta nrld-conf (5to/6to argumento)"
+fi
+
+# --- 10. NEEDED con offset > 256 KB dentro de .dynstr.
+#      Regresion real: get_needed_names cacheaba .dynstr en 256 KB; en
+#      binarios grandes (Electron, .dynstr ~858 KB) TODOS los NEEDED caian
+#      fuera y el guard decia "[OK]". need_far pone el unico NEEDED en
+#      offset 0x40101 y pide una lib inexistente: debe reportarse.
+#      Usa el nrld de sysroot fake (con un core ELF minimo) para que el caso
+#      no dependa de que el sysroot real este poblado: aisla el parser.
+if [ -n "$NR_NOSYS" ] && [ -n "$NOSYS_ROOT" ]; then
+    NR_FAR="$NR_NOSYS"
+    mkdir -p "$NOSYS_ROOT/usr/lib" || fail "10: no se pudo crear $NOSYS_ROOT/usr/lib"
+    cp "$WORK/need_vdpau" "$NOSYS_ROOT/usr/lib/libc.so.6"
+    cp "$WORK/need_vdpau" "$NOSYS_ROOT/usr/lib/ld-linux-x86-64.so.2"
+else
+    NR_FAR="$NR"
+fi
+out=$(NEONATOX_STRICT_SYSROOT=1 NRLD_DEBUG=1 "$NR_FAR" "$WORK/need_far" 2>&1)
+rc=$?
+echo "$out" | grep -q "libnrld-missing-far.so.1" \
+    || fail "10: el guard deberia parsear NEEDED mas alla de 256 KB de .dynstr"
+echo "$out" | grep -q "Falta la libreria glibc" \
+    || fail "10: need_far deberia reportarse como libreria faltante"
+if echo "$out" | grep -q "Todas las NEEDED"; then
+    fail "10: el guard NO debe decir OK cuando el NEEDED no se resuelve"
+fi
+if [ "$rc" -eq 0 ]; then
+    fail "10: strict deberia fallar (rc!=0) con need_far"
+fi
+if [ -n "$NR_NOSYS" ] && [ -n "$NOSYS_ROOT" ]; then
+    rm -f "$NOSYS_ROOT/usr/lib/libc.so.6" \
+          "$NOSYS_ROOT/usr/lib/ld-linux-x86-64.so.2"
+fi
+echo "ok 10: NEEDED con offset >256 KB detectado (sin falso [OK])"
+
+# --- 11. sysroot que NO es glibc: error claro antes de cualquier exec.
+#      Regresion real: sin loader glibc se intentaba la copia con PT_INTERP
+#      y el fallback, ambos ENOENT ("execve falló con código 2"). Ahora debe
+#      avisar que el sysroot parece musl y salir sin execve.
+if [ -n "$NR_NOSYS" ] && [ -n "$NOSYS_ROOT" ]; then
+    mkdir -p "$NOSYS_ROOT/usr/lib" || fail "11: no se pudo crear $NOSYS_ROOT/usr/lib"
+    : > "$NOSYS_ROOT/usr/lib/ld-musl-x86_64.so.1"
+    out=$("$NR_NOSYS" "$WORK/need_vdpau" 2>&1)
+    rc=$?
+    echo "$out" | grep -q "El sysroot no es glibc" \
+        || fail "11: deberia avisar que el sysroot no es glibc"
+    echo "$out" | grep -q "falta el loader glibc" \
+        || fail "11: deberia nombrar el loader glibc que falta"
+    echo "$out" | grep -q "encontrado loader musl" \
+        || fail "11: deberia detectar la firma musl del sysroot"
+    if echo "$out" | grep -q "execve"; then
+        fail "11: NO deberia intentar execve con el sysroot roto"
+    fi
+    if [ "$rc" -eq 0 ]; then
+        fail "11: deberia fallar (rc!=0) con el sysroot no-glibc"
+    fi
+    echo "ok 11: sysroot no-glibc -> error claro, sin execve"
+else
+    echo "SKIP 11: falta nrld-nosys (7mo/8vo argumento)"
 fi
 
 echo "TODOS LOS TESTS OK"

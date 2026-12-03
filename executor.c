@@ -261,17 +261,19 @@ void print_usage_help(void) {
     print_out("\n");
     print_out("Que hace con BIN:\n");
     print_out("  1. Detecta el binario real (AT_EXECFN o argv[1]) y exige que sea ELF.\n");
-    print_out("  2. AppImage type-2: extrae el squashfs a /tmp/nrld-appimage-<pid>/\n");
+    print_out("  2. Sanidad del sysroot: exige libc.so.6 y el loader glibc; si el\n");
+    print_out("     sysroot es musl o esta incompleto, lo explica y sale (rc=1).\n");
+    print_out("  3. AppImage type-2: extrae el squashfs a /tmp/nrld-appimage-<pid>/\n");
     print_out("     (sin FUSE, nunca escribe fuera de /tmp) y usa el binario interno\n");
     print_out("     mas sus dirs de librerias internas (lib/, usr/lib/<triplet>, ...).\n");
-    print_out("  3. Guard transitivo de DT_NEEDED: verifica que cada libreria necesitada\n");
+    print_out("  4. Guard transitivo de DT_NEEDED: verifica que cada libreria necesitada\n");
     print_out("     (y las de sus dependencias) resuelve dentro del sysroot glibc.\n");
-    print_out("  4. Extralibfinder: si un soname falta en los dirs estandar, lo busca\n");
+    print_out("  5. Extralibfinder: si un soname falta en los dirs estandar, lo busca\n");
     print_out("     en subdirectorios no estandar del sysroot (gvfs/, pulseaudio/, ...)\n");
     print_out("     y anade ese dir a LD_LIBRARY_PATH / --library-path.\n");
-    print_out("  5. Corrige DT_NEEDED absolutos creando copias parcheadas en\n");
+    print_out("  6. Corrige DT_NEEDED absolutos creando copias parcheadas en\n");
     print_out("     /tmp/nrld-patch-<pid>/ (traducidos a soname resoluble por --library-path).\n");
-    print_out("  6. Executa una copia parcheada (<base>-nrld-<pid>) de BIN en su\n");
+    print_out("  7. Executa una copia parcheada (<base>-nrld-<pid>) de BIN en su\n");
     print_out("     propio directorio cuyo PT_INTERP apunta al loader glibc real (cargado\n");
     print_out("     in-process por el kernel): /proc/self/exe queda en el dir de la app,\n");
     print_out("     los hijos que re-ejecutan su propio binario funcionan. LD_PRELOAD con\n");
@@ -509,6 +511,16 @@ void nrld_main(long *sp) {
        inherited (the generic env-copy loop already carries an inherited copy). */
     my_strcpy(g_strict_env, "NEONATOX_STRICT_SYSROOT=1");
 
+    /* Sanidad del core del sysroot: sin libc.so.6 + loader glibc NINGUN
+       camino puede funcionar (ni la copia con PT_INTERP ni el loader como
+       principal). Se comprueba antes de extraer/copiar para no dejar
+       residuos ni intentar execve condenados a ENOENT. El mensaje explica
+       si el sysroot parece musl (caso tipico: bootstrap con el repo musl). */
+    if (!sysroot_glibc_sanity()) {
+        syscall1(SYS_exit, 1);
+        return;
+    }
+
     /* AppImage type-2 native handling: extract the embedded squashfs to /tmp
        with the host's musl `unsquashfs` and run the internal binary instead of
        the AppImage stub. No FUSE, never writes outside /tmp, musl host tools
@@ -589,7 +601,7 @@ void nrld_main(long *sp) {
         int missing = check_needed_libs(guard_bin, lib_root);
         if (missing > 0 && sysroot_strict) {
             print_err("[ERROR] Sysroot glibc incompleto: faltan librerias que caerian a /usr/lib (musl)\n");
-            print_err("[ERROR] Instala las librerias glibc faltantes en /usr/lib/glibc6/usr/lib\n");
+            print_err("[ERROR] Instala las librerias glibc faltantes (no builds musl) en " NEO_SYSROOT "/usr/lib\n");
             syscall1(SYS_exit, 1);
             return;
         }

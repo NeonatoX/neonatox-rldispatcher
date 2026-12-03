@@ -22,19 +22,19 @@ entorno musl del host (sin mezclar dos libcs en un mismo proceso).
 | Archivo | Líneas | Rol |
 |---|---|---|
 | `nrld.c` | 36 | Punto de entrada: solo el stub de entrada `_start` (asm) que pasa el stack al `executor`. |
-| `executor.c` / `.h` | 784 | Flujo principal: `argc/argv/envp/auxv`, `AT_EXECFN`, modo manual vs directo, guard no-ELF, build de `LD_LIBRARY_PATH`/`LD_PRELOAD`/`QT_PLUGIN_PATH`/`NEONATOX_*`, sanitización de `LD_*`, **modo raíz** (fork + swap de symlinks de `/lib64`) vs **modo usuario** (copia parcheada → loader glibc **in-process**), watchdog y limpieza de residuos, `--help`. |
+| `executor.c` / `.h` | 900 | Flujo principal: `argc/argv/envp/auxv`, `AT_EXECFN`, modo manual vs directo, guard no-ELF, build de `LD_LIBRARY_PATH`/`LD_PRELOAD`/`QT_PLUGIN_PATH`/`NEONATOX_*`, sanitización de `LD_*`, **modo raíz** (fork + swap de symlinks de `/lib64`) vs **modo usuario** (copia parcheada → loader glibc **in-process**), watchdog y limpieza de residuos, `--help`. |
 | `utils.c` / `.h` | 225 | Runtime freestanding compartido: syscalls crudos `syscall0..4`, strings (`my_strlen/cpy/cat/cmp`), log por niveles a stderr (`print_msg`/`print_out`/`print_err`/`print_flush`), helpers de fichero/ruta (`file_exists`, `uint_to_str`, `read_at`, `resolve_path`, `get_directory`, `can_write_dir`) y `rm_rf`. |
-| `elf_parser.c` / `.h` | 412 | Solo **formato ELF**: `e_ident`, `DT_NEEDED` (`PT_DYNAMIC`/`PT_LOAD`, vaddr→offset), el parche de `EI_ABIVERSION` (AppImage/type-2) y la copia con `PT_INTERP` reescrito al loader real (con self-sweep de copias viejas). |
-| `sysroot_manager.c` / `.h` | 565 | Política de aislamiento musl↔glibc: resolución de sonames (dir del binario + subdirs estándar + dirs extra + sysroot, con fallback **extralibfinder**), guard **transitivo** de `DT_NEEDED` (incluido el **límite interno de dirs extra**), copias parcheadas de NEEDED absolutos (`shadow`), lectura de `/etc/nrld.conf` y registro de directorios extra de librerías. |
+| `elf_parser.c` / `.h` | 443 | Solo **formato ELF**: `e_ident`, `DT_NEEDED` (`PT_DYNAMIC`/`PT_LOAD`, vaddr→offset, leyendo cada cadena **por offset** sin cachear `.dynstr` en un buffer fijo), el parche de `EI_ABIVERSION` (AppImage/type-2) y la copia con `PT_INTERP` reescrito al loader real (con self-sweep de copias viejas). |
+| `sysroot_manager.c` / `.h` | 630 | Política de aislamiento musl↔glibc: resolución de sonames (dir del binario + subdirs estándar + dirs extra + sysroot, con fallback **extralibfinder**), **sanidad del core del sysroot** (exige `libc.so.6` + loader glibc y detecta la firma musl), guard **transitivo** de `DT_NEEDED` (incluido el **límite interno de dirs extra** y el chequeo **ABI** de cada lib resuelta), copias parcheadas de NEEDED absolutos (`shadow`), lectura de `/etc/nrld.conf` (`key = value`) y registro de directorios extra de librerías. |
 | `appimages.c` / `.h` | 450 | Soporte AppImage type-2 (extracción squashfs a `/tmp`, binario interno) + los walkers recursivos de directorios: libs internas, plugin Qt (`QT_PLUGIN_PATH`) y el barrido de extracciones viejas. |
 | `nrld_paths.h` | 26 | Constantes de compilación compartidas: `NEO_SYSROOT`/`NEO_BINDIR` (overridables con `-D`), loader real, ruta del interp, dirs del sysroot, `GCONV_DIR`, proxy. |
-| `proxy_readlink.c` | 978 | `LD_PRELOAD` que endereza `readlink("/proc/self/exe")` y aplica la aislación ABI en runtime (`dlopen` strict + estado del scan **por hilo** + crash diagnostics), **transparente bajo musl** (guard ABI: `dlopen("libc.so.6")==NULL` → pasa todo sin tocar nada). |
-| `meson.build` / `meson_options.txt` | — | Build del proyecto (ver **Compilar**): `nrld` (executable freestanding static), `libnrld-proxy.so` (shared, `-ftls-model=initial-exec`), la variante de test `nrld-lim2` (`-DMAX_EXTRA_DIRS=2`, `install:false`), genera e instala `/etc/nrld.conf` + `/etc/profile.d/nrld-profile.sh` (plantillas con `@PLACEHOLDERS@`), symlink `/lib64/ld-linux-x86-64.so.2`, y los tests E2E + TSan. |
+| `proxy_readlink.c` | 984 | `LD_PRELOAD` que endereza `readlink("/proc/self/exe")` y aplica la aislación ABI en runtime (`dlopen` strict + estado del scan **por hilo** + crash diagnostics), **transparente bajo musl** (guard ABI: `dlopen("libc.so.6")==NULL` → pasa todo sin tocar nada). |
+| `meson.build` / `meson_options.txt` | — | Build del proyecto (ver **Compilar**): `nrld` (executable freestanding static), `libnrld-proxy.so` (shared, `-ftls-model=initial-exec`), las variantes de test `nrld-lim2` (`-DMAX_EXTRA_DIRS=2`), `nrld-conf` (`-DNRLCONF_PATH=<build>/test-nrld.conf`) y `nrld-nosys` (`-DNEO_SYSROOT=<build>/fake-sysroot`), todas `install:false`; opción `-Dglibc_include=` para compilar el proxy con las cabeceras de otro árbol glibc (si el sysroot no las tiene, avisa y usa las del host con `Lmid_t` shimado); genera e instala `/etc/nrld.conf` + `/etc/profile.d/nrld-profile.sh` (plantillas con `@PLACEHOLDERS@`), symlink `/lib64/ld-linux-x86-64.so.2`, y los tests E2E + TSan. |
 | `nrld.conf` | 16 | Plantilla de `/etc/nrld.conf` (host): `key = value` — `library_path` (LD_LIBRARY_PATH), `proxy` (LD_PRELOAD) y la clave `strict` (modo estricto global). |
 | `nrld-profile.sh` | 29 | Plantilla de `/etc/profile.d/nrld-profile.sh`: exporta `LD_PRELOAD` **condicionalmente** si el proxy existe en el filesystem (evita errores en chroot) y `NEONATOX_SYSROOT`; **no** exporta `LD_LIBRARY_PATH` (se inyecta por nrld). Sirve para que las pestañas de Firefox/Brave hereden el proxy (ver **Uso**). |
 | `scripts/post-install.sh` | 20 | Refresca el cache `ldconfig` del sysroot glibc (`-n` con los dirs del sysroot); no fatal, salta con `DESTDIR`. |
-| `test/gen_probes.py` | 578 | Genera ELF64 x86-64 mínimos de prueba (struct-only, sin toolchain glibc): `need_vdpau` (NEEDED `libvdpau_trace.so.1`), `need_missing` (NEEDED inexistente) y `need_multi` (varios DT_NEEDED: `libc.so.6` + 3 libs que solo viven en subdirs no estándar del sysroot — `vdpau/`, `gvfs/`, `cairo/` — para forzar 3 dirs extra distintos). |
-| `test/run_tests.sh` | 140 | E2E (corre vía `meson test`): humo rc=0, sweep ≤1 copia oculta, strict vs default, proxy transparente bajo musl, **canal stdout limpio** (regresión de Investigación 05: nrld no escribe nada por defecto y el diagnóstico con `NRLD_DEBUG=3` va a stderr) y **límite interno de dirs extra** (con `nrld-lim2`: aviso duro + lib reportada como faltante; con el límite real: rc=0). |
+| `test/gen_probes.py` | 587 | Genera ELF64 x86-64 mínimos de prueba (struct-only, sin toolchain glibc): `need_vdpau` (NEEDED `libvdpau_trace.so.1`), `need_missing` (NEEDED inexistente), `need_multi` (varios DT_NEEDED: `libc.so.6` + 3 libs que solo viven en subdirs no estándar del sysroot — `vdpau/`, `gvfs/`, `cairo/` — para forzar 3 dirs extra distintos) y `need_far` (único NEEDED en offset > 256 KB de `.dynstr`, regresión del guard que truncaba `.dynstr`). |
+| `test/run_tests.sh` | 231 | E2E (corre vía `meson test`): humo rc=0, sweep ≤1 copia oculta, strict vs default, proxy transparente bajo musl, **canal stdout limpio** (regresión de Investigación 05: nrld no escribe nada por defecto y el diagnóstico con `NRLD_DEBUG=3` va a stderr), **límite interno de dirs extra** (con `nrld-lim2`: aviso duro + lib reportada como faltante; con el límite real: rc=0), **parser de conf `key = value`** (`nrld-conf`: `log_level` 3/0 y `strict`), **NEEDED con offset > 256 KB** (`need_far`, sin falso `[OK]`) y **sysroot que no es glibc** (`nrld-nosys`: error claro, sin `execve`). |
 | `test/tsan/tsan_dlopen.c` | 59 | Harness del test TSan: N hilos × N `dlopen()` concurrentes de la misma lib (8 × 500 `libm.so.6` por defecto), para sacar a luz la carrera del estado del scan strict. |
 | `test/tsan/run_tsan.sh` | 145 | Test TSan (corre vía `meson test`): construye el harness y el proxy dos veces (globals vs TLS) con el toolchain glibc del sysroot, exige que la build con globals **sí** reporte la carrera y la build con TLS **no**, y que el veredicto single-thread no cambie. `SKIP` (77) si el sysroot no trae toolchain glibc/`libtsan`. |
 | `test/tsan/tsan.supp` | 8 | Supresiones de TSan: silencia el ruido de glibc (el loader actualiza su link map desde varios hilos durante `dlopen`/`dlclose`). |
@@ -65,17 +65,19 @@ Uso:
 
 Que hace con BIN:
   1. Detecta el binario real (AT_EXECFN o argv[1]) y exige que sea ELF.
-  2. AppImage type-2: extrae el squashfs a /tmp/nrld-appimage-<pid>/
+  2. Sanidad del sysroot: exige libc.so.6 y el loader glibc; si el
+     sysroot es musl o esta incompleto, lo explica y sale (rc=1).
+  3. AppImage type-2: extrae el squashfs a /tmp/nrld-appimage-<pid>/
      (sin FUSE, nunca escribe fuera de /tmp) y usa el binario interno
      mas sus dirs de librerias internas (lib/, usr/lib/<triplet>, ...).
-  3. Guard transitivo de DT_NEEDED: verifica que cada libreria necesitada
+  4. Guard transitivo de DT_NEEDED: verifica que cada libreria necesitada
      (y las de sus dependencias) resuelve dentro del sysroot glibc.
-  4. Extralibfinder: si un soname falta en los dirs estandar, lo busca
+  5. Extralibfinder: si un soname falta en los dirs estandar, lo busca
      en subdirectorios no estandar del sysroot (gvfs/, pulseaudio/, ...)
      y anade ese dir a LD_LIBRARY_PATH / --library-path.
-  5. Corrige DT_NEEDED absolutos creando copias parcheadas en
+  6. Corrige DT_NEEDED absolutos creando copias parcheadas en
      /tmp/nrld-patch-<pid>/ (traducidos a soname resoluble por --library-path).
-  6. Executa una copia parcheada (<base>-nrld-<pid>) de BIN en su
+  7. Executa una copia parcheada (<base>-nrld-<pid>) de BIN en su
      propio directorio cuyo PT_INTERP apunta al loader glibc real (cargado
      in-process por el kernel): /proc/self/exe queda en el dir de la app,
      los hijos que re-ejecutan su propio binario funcionan. LD_PRELOAD con
@@ -148,7 +150,7 @@ Copyright (C) 2026 Carlos Sanchez. Licencia GPL v3.
 | `read_eident`, `is_elf` | Lectura de la cabecera ELF y detección de la firma. |
 | `copy_file_contents` | Copia de ficheros en chunks de 64 KB (para parchear). |
 | `maybe_patch_abi_version` | Los ELF type-2/AppImage llevan `EI_ABIVERSION != 0` y el loader glibc los **rechaza**; crea copia parcheada en `/tmp/nrld-<pid>/` y ejecuta la copia (el original queda intacto). |
-| `get_needed_names` | Parsea `DT_NEEDED` de un ELF (vía `PT_DYNAMIC`/`PT_LOAD`, vaddr→offset) y su `DT_SONAME`. |
+| `get_needed_names` | Parsea `DT_NEEDED` de un ELF (vía `PT_DYNAMIC`/`PT_LOAD`, vaddr→offset) y su `DT_SONAME`. Lee **cada cadena por offset** con `read_at` (máx. 256 B) en vez de cachear `.dynstr` en un buffer fijo: en binarios grandes (Electron, `.dynstr` ~858 KB) el truncado a 256 KB dejaba **todos** los NEEDED fuera y el guard reportaba `[OK]` en falso. |
 | `make_interp_patched_copy` | Crea la copia parcheada `<base>-nrld-<pid>` en el dir del app (interp → loader real embebido al EOF, sin límite), con self-sweep de copias viejas (`nrld_copy_in_use` + `sweep_stale_interp_copies`: una copia se conserva solo mientras algún proceso vivo la tiene como `/proc/self/exe`). |
 
 ### `sysroot_manager.c`
@@ -158,15 +160,16 @@ Copyright (C) 2026 Carlos Sanchez. Licencia GPL v3.
 | `resolve_lib_path` | Soname → ruta: dir del binario + subdirs estándar + `g_extra_libdirs` + sysroot; con fallback **extralibfinder**. Si el dir donde vive la lib no cabe en el array de dirs extra (`MAX_EXTRA_DIRS`, 64) **no devuelve la ruta**: avisa (`[ERROR] g_extra_libdirs lleno`) y la lib se reporta como **faltante** (el loader en runtime no la vería: mejor fallar limpio que mentir con un `[OK]`). |
 | `find_lib_under` / `find_lib_in_sysroot` | **Extralibfinder**: localiza un soname faltante recursivamente en subdirectorios no estándar del sysroot (`gvfs/`, `pulseaudio/`, `engines-3/`, `dri/`...) y registra el dir para `resolve_lib_path` + `--library-path`. Nunca mira musl `/usr/lib`. |
 | `create_shadow_copy` | `DT_NEEDED` con **ruta absoluta** (e.g. `libxul.so`): el loader ignora el path pero pierde la lib; se traduce a soname en una copia parcheada que `--library-path` sí resuelve. |
-| `scan_missing_libs` / `check_needed_libs` | Guard **transitivo** de cobertura NEEDED (BFS con visited, ciclo/dedup acotado a 512): recorre los `DT_NEEDED` de cada lib que resuelve dentro del sysroot. |
-| `sysroot_load_conf` | Lee `/etc/nrld.conf` (host, lo escribe el instalador) por raw syscalls: `library_path`/`proxy` (overrides de LD_LIBRARY_PATH/LD_PRELOAD), token `strict` → todas las apps estrictas sin prefijo env, y `log_level` (nivel de log global, sustituible por `NRLD_DEBUG` por proceso). |
+| `scan_missing_libs` / `check_needed_libs` | Guard **transitivo** de cobertura NEEDED (BFS con visited, ciclo/dedup acotado a 512): recorre los `DT_NEEDED` de cada lib que resuelve dentro del sysroot. Cada lib resuelta se comprueba además por **ABI**: si declara `NEEDED libc.so` es un build **musl** y se cuenta como faltante (`[ADV] Libreria musl dentro del sysroot glibc`), porque cargarla bajo glibc mezclaría dos libcs. |
+| `sysroot_load_conf` | Lee `/etc/nrld.conf` (host, lo escribe el instalador) por raw syscalls con parser **por líneas** (`key = value` o `key=value`): `library_path`/`proxy` (overrides de LD_LIBRARY_PATH/LD_PRELOAD), token `strict` → todas las apps estrictas sin prefijo env, y `log_level` (nivel de log global, sustituible por `NRLD_DEBUG` por proceso). El parser anterior partía por espacios y no veía el `=` de `key = value`: `log_level`/`library_path`/`proxy` se ignoraban en silencio. |
+| `sysroot_glibc_sanity` | Sanidad del **core** del sysroot, llamada al arranque antes de extraer/copiar: exige `libc.so.6` y `ld-linux-x86-64.so.2` presentes y ELF. Si faltan, imprime un `[ERROR]` intuitivo (nombra lo que falta y detecta la firma musl: `ld-musl-*` o `libc.so` ELF) y nrld sale con `rc=1` **sin intentar ningún `execve`**. Sustituye los dos ENOENT crípticos (`execve de la copia falló` / `execve falló con código 2`). |
 | `sysroot_*_extra_libdir*`, `append_lib_subdirs` | Registro de directorios extra de librerías (AppImage interno, subdirs no estándar) y montaje de la lista `:` para `LD_LIBRARY_PATH`. `append_lib_subdirs` es **acotado** (`bufsz`): si el buffer se llena avisa y deja de añadir (nunca desborda; un dir fuera del `LD_LIBRARY_PATH` es un dir que el loader no ve). |
 
 ### `executor.c`
 
 | Sección | Qué resuelve |
 |---|---|
-| `nrld_main` | Entrada: `argc/argv/envp/auxv`, `AT_EXECFN`, modo manual (`nrld BIN`) vs directo (`PT_INTERP`), guard no-ELF, lectura de conf, build de `LD_LIBRARY_PATH`/`LD_PRELOAD`/`QT_PLUGIN_PATH`/`NEONATOX_REAL_EXE`/`NEONATOX_SYSROOT`, sanitización de `LD_*`, y el **modo raíz** (fork + swap de symlinks de `/lib64`) vs **modo usuario** (`make_interp_patched_copy` → exec de la copia parcheada con el loader in-process; fallback al exec directo del loader real si no hay `PT_INTERP` o el dir no es escribible). |
+| `nrld_main` | Entrada: `argc/argv/envp/auxv`, `AT_EXECFN`, modo manual (`nrld BIN`) vs directo (`PT_INTERP`), guard no-ELF, lectura de conf, **sanidad del core del sysroot** (aborta con error claro si no es glibc), build de `LD_LIBRARY_PATH`/`LD_PRELOAD`/`QT_PLUGIN_PATH`/`NEONATOX_REAL_EXE`/`NEONATOX_SYSROOT`, sanitización de `LD_*`, y el **modo raíz** (fork + swap de symlinks de `/lib64`) vs **modo usuario** (`make_interp_patched_copy` → exec de la copia parcheada con el loader in-process; fallback al exec directo del loader real si no hay `PT_INTERP` o el dir no es escribible). |
 | `cleanup_run_residue` + watchdog | Antes del `execve` de la copia, nrld fork un **watchdog** que espera (poll `kill(getppid(),0)` + `/proc/<pid>/stat` a 30 ms) a que la app muera y borra los residuos del run: la copia `<base>-nrld-<pid>`, el dir ABI `/tmp/nrld-<pid>`, la extracción AppImage y los parches de DT_NEEDED absolutos — nada queda tras salir con normalidad (verificado: corridas repetidas dejan 0 copias). El self-sweep sigue como red de seguridad (kill/Ctrl-C matan al grupo antes de limpiar). |
 | `launcher_bin_redirect` | Launcher estilo mozilla (`firefox`/`firefox-bin`, `thunderbird`...): el launcher es un ELF pequeño que deriva el binario real con `readlink("/proc/self/exe")` + `"-bin"`. En modo usuario `/proc/self/exe` es la copia `<base>-nrld-<pid>`, así que la derivación da `<base>-nrld-<pid>-bin` → `Exec failed with error: No such file or directory` (regresión Firefox moderno + ESR). Si existe el hermano `<base>-bin` (ELF) en el mismo dir, nrld ejecuta directamente ese binario real saltándose el launcher. Solo en modo usuario; en modo ROOT el launcher corre nativo y resuelve bien. |
 | `print_usage_help` | El `--help` (stdout, es salida pedida). |
@@ -207,18 +210,42 @@ Vía **meson** (recomendado: genera también `/etc/nrld.conf`, `/etc/profile.d/n
 el symlink del interp y el test E2E):
 
 ```bash
-meson setup build --prefix=/usr        # opciones: -Dglibc_sysroot=...
+meson setup build --prefix=/usr        # opciones: -Dglibc_sysroot=... -Dglibc_include=...
 meson compile -C build
 meson test -C build                    # E2E (no necesita root)
 sudo meson install -C build            # root: instala + symlink + ldconfig del sysroot
 ```
 
+> **nrld no necesita glibc para compilarse** (es freestanding: un TU por
+> módulo, sin libc). Solo `libnrld-proxy.so` usa tipos GNU de libc, y de todas
+> las cabeceras glibc solo falta `Lmid_t` en musl (`typedef long int Lmid_t`,
+> ya shimado en `proxy_readlink.c`). Por eso el build funciona **aunque el
+> sysroot esté vacío**: si `<glibc_sysroot>/usr/include` no existe, se compila
+> con las cabeceras del host y se emite un `WARNING` (el binario sigue
+> apuntando a `NEO_SYSROOT` para runtime). Si prefieres las cabeceras glibc
+> reales, apunta a otro árbol glibc sin cambiar el `NEO_SYSROOT`:
+>
+> ```bash
+> meson configure build -Dglibc_include=/ruta/al/arbol-glibc/usr/include
+> sudo meson install -C build
+> ```
+>
+> Verificado: la `.so` sale con la **misma interfaz de símbolos** (y sin
+> `DT_NEEDED`) compilando con cabeceras glibc o con las del host.
+
+> El E2E asume un sysroot glibc **poblado** (casos 1–8 usan libs reales del
+> sysroot). Los casos 9/10/11 usan una conf del build y variantes con sysroot
+> fake, así que no dependen de `/etc` ni del sysroot real. Con el sysroot
+> vacío/`musl` los casos que lo tocan fallan con el error de sanidad
+> (que es exactamente el comportamiento esperado de nrld).
+
 O receta **manual** (mismos binarios, sin conf/perfil/symlink automático):
 
 ```bash
 # 1. Proxy (sin libc: deja símbolos undefined, los resuelve glibc en runtime)
+#    Opcional -I<arbol-glibc>/usr/include; sin el usa las cabeceras del host
+#    (Lmid_t va shimado en proxy_readlink.c).
 gcc -nostdlib -shared -fPIC -ftls-model=initial-exec -o libnrld-proxy.so \
-    -I/usr/lib/glibc6/usr/include \
     proxy_readlink.c
 
 # 2. Fake loader (freestanding, sin libc) -- un TU por modulo
@@ -227,7 +254,11 @@ gcc -nostdlib -static -ffreestanding -fno-stack-protector -O2 -s \
     nrld.c utils.c elf_parser.c sysroot_manager.c appimages.c executor.c
 ```
 
-> `-I/usr/lib/glibc6/usr/include`: cabeceros glibc del sysroot (definen `Lmid_t`).
+> `-I<arbol-glibc>/usr/include` (opcional): cabeceras glibc para el proxy
+> (definen `Lmid_t`). No hace falta: sin ellas se compila con las del host
+> porque `Lmid_t` va shimado (`#ifndef __GLIBC__`), y la `.so` resultante tiene
+> la misma interfaz de símbolos. El build meson expone lo mismo con
+> `-Dglibc_include=<ruta>/usr/include` (si no, avisa y usa las del host).
 > (En el build meson, `NEO_SYSROOT`/`NEO_BINDIR` se pasan con `-D`; en la receta
 > manual valen sus defaults `-DNEO_SYSROOT="/usr/lib/glibc6"`,
 > `-DNEO_BINDIR="/usr/lib/neonatox"`.)
@@ -236,6 +267,11 @@ gcc -nostdlib -static -ffreestanding -fno-stack-protector -O2 -s \
 > ejercitar el guard de "g_extra_libdirs lleno" (ver `test/run_tests.sh`, caso 8).
 > En la receta manual se obtiene igual con
 > `-DMAX_EXTRA_DIRS=2` (el header lo pisa con un `#ifndef`).
+> Para los casos 9 y 11 el build genera también `nrld-conf`
+> (`-DNRLCONF_PATH=<build>/test-nrld.conf`) y `nrld-nosys`
+> (`-DNEO_SYSROOT=<build>/fake-sysroot`), así el E2E ejercita el parser de conf y
+> el error de sysroot no-glibc sin tocar `/etc` ni el sysroot real
+> (`NRLCONF_PATH` también es `#ifndef`).
 > `-nostdlib` en el proxy: si se enlazara con el `gcc` musl del host emitiría
 > `NEEDED [libc.so]` (soname musl) → "invalid ELF header" en el loader glibc.
 > El proxy debe compilarse **sin** libc del host y con `-fno-stack-protector`
@@ -363,6 +399,33 @@ cualquier dependencia `DT_NEEDED` (guard transitivo) o si un `dlopen` en runtime
 una build musl de `/usr/lib` — en vez del SIGSEGV de mezcla de libcs en `strtod_l`.
 El proxy es **transparente bajo musl**: el mismo `LD_PRELOAD` global del perfil no rompe
 los binarios musl del host (ver `test/run_tests.sh`, caso 4).
+
+### El sysroot debe ser glibc (no un userland musl)
+
+`/usr/lib/glibc6` tiene que contener un **userland glibc** (su propio loader y
+`libc.so.6`). Poblar el sysroot desde el repo **musl** del host (el error de capa 8
+del bootstrap con nhopkg) deja un sysroot donde `libc.so.6` y
+`ld-linux-x86-64.so.2` no existen: ninguna app glibc puede arrancar. Antes el fallo
+salía como `[OK] Todas las NEEDED` seguido de dos `execve` ENOENT; ahora se detecta al
+arranque y se explica:
+
+```text
+[ERROR] El sysroot no es glibc (o esta incompleto): /usr/lib/glibc6
+[ERROR] Parece un userland musl o una instalacion a medias; sin glibc
+[ERROR] las aplicaciones glibc no pueden arrancar.
+[ERROR]   falta el loader glibc: /usr/lib/glibc6/usr/lib/ld-linux-x86-64.so.2
+[ERROR]   falta libc glibc:      /usr/lib/glibc6/usr/lib/libc.so.6
+[ERROR]   encontrado loader musl: /usr/lib/glibc6/usr/lib/ld-musl-x86_64.so.1
+[ERROR] Repuebla el sysroot con builds glibc (revisa el repo de nhopkg
+[ERROR] y el bind-mount) y vuelve a intentarlo.
+```
+
+El chequeo sustituye/repuebla, **no fusiona**: los sonames colisionan (`libc.so`,
+`libm.so`, ...) y mezclar builds musl y glibc en el mismo árbol reproduce la mezcla de
+dos libcs. Además de `libc.so.6` + loader, el guard transitivo verifica la **ABI** de
+cada lib resuelta: una lib del sysroot que declara `NEEDED libc.so` es musl y se
+reporta como faltante (`[ADV] Libreria musl dentro del sysroot glibc`), en vez de dar
+un `[OK]` falso.
 
 ---
 

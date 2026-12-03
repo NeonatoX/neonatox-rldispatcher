@@ -13,7 +13,30 @@ sysroot = get_option('glibc_sysroot')
 ndir    = get_option('neonatox_dir')
 interp  = get_option('interp_path')
 
-glibc_incs = join_paths(sysroot, 'usr', 'include')
+# Cabeceras para compilar el proxy. Por defecto las del sysroot, pero se
+# pueden apuntar a otro arbol glibc con -Dglibc_include=... para poder
+# compilar/instalar aunque /usr/lib/glibc6 aun no tenga su userland glibc
+# (el binario sigue apuntando a NEO_SYSROOT, que no cambia).
+glibc_include_opt = get_option('glibc_include')
+if glibc_include_opt == ''
+    glibc_incs = join_paths(sysroot, 'usr', 'include')
+else
+    glibc_incs = glibc_include_opt
+endif
+
+# Sin cabeceras glibc el proxy tampoco es un problema: proxy_readlink.c solo
+# necesita `Lmid_t`, que ya viene shimado cuando se compila con las cabeceras
+# del host (musl). Se prefieren las del sysroot si estan, porque son las del
+# ABI real en runtime.
+fs = import('fs')
+if glibc_incs != '' and not fs.exists(join_paths(glibc_incs, 'dlfcn.h'))
+    warning('No encuentro las cabeceras glibc en ' + glibc_incs + '.\n' +
+            'Compilando libnrld-proxy.so con las cabeceras del host (solo hace\n' +
+            'falta Lmid_t, ya shimado en proxy_readlink.c). El binario sigue\n' +
+            'apuntando a NEO_SYSROOT=' + sysroot + '.\n' +
+            'Para usar las de otro arbol glibc: meson configure <builddir> -Dglibc_include=<ruta>/usr/include')
+    glibc_incs = ''
+endif
 
 nrld_sources = files(
     'nrld.c',
@@ -24,11 +47,14 @@ nrld_sources = files(
     'executor.c',
 )
 
-nrld_cargs = [
+nrld_cargs_common = [
     '-ffreestanding',
     '-fno-stack-protector',
-    '-DNEO_SYSROOT="@0@"'.format(sysroot),
     '-DNEO_BINDIR="@0@"'.format(ndir),
+]
+
+nrld_cargs = nrld_cargs_common + [
+    '-DNEO_SYSROOT="@0@"'.format(sysroot),
 ]
 
 nrld = executable('nrld',
@@ -50,20 +76,45 @@ nrld_lim2 = executable('nrld-lim2',
     install: false,
 )
 
+# Variante SOLO para tests: conf en una ruta de build (no /etc/nrld.conf),
+# para ejercitar el parser "key = value" sin tocar la configuracion del host.
+nrld_conf_path = join_paths(meson.current_build_dir(), 'test-nrld.conf')
+nrld_conf = executable('nrld-conf',
+    sources: nrld_sources,
+    c_args: nrld_cargs + ['-DNRLCONF_PATH="@0@"'.format(nrld_conf_path)],
+    link_args: ['-nostdlib', '-static'],
+    install: false,
+)
+
+# Variante SOLO para tests: sysroot inexistente/vacio. Sirve para comprobar
+# que nrld detecta que el sysroot no es glibc y falla con un error claro
+# (sin intentar execve).
+nrld_nosys_root = join_paths(meson.current_build_dir(), 'fake-sysroot')
+nrld_nosys = executable('nrld-nosys',
+    sources: nrld_sources,
+    c_args: nrld_cargs_common + ['-DNEO_SYSROOT="@0@"'.format(nrld_nosys_root)],
+    link_args: ['-nostdlib', '-static'],
+    install: false,
+)
+
+proxy_cargs = [
+    # El estado del scan strict (found_bad/bad_path/verdict_cache) es TLS
+    # por hilo. initial-exec -> acceso directo (sin __tls_get_addr): el
+    # proxy es siempre LD_PRELOAD, asi que su bloque TLS es estatico.
+    # OJO: nunca dlopen()ear este .so (initial-exec + bloque grande
+    # excede el surplus de TLS estatico de glibc -> "cannot allocate
+    # memory in static TLS block").
+    '-ftls-model=initial-exec',
+    '-DNEO_SYSROOT="@0@"'.format(sysroot),
+    '-DNEO_BINDIR="@0@"'.format(ndir),
+]
+if glibc_incs != ''
+    proxy_cargs += ['-I' + glibc_incs]
+endif
+
 proxy = shared_library('nrld-proxy',
     sources: 'proxy_readlink.c',
-    c_args: [
-        '-I' + glibc_incs,
-        # El estado del scan strict (found_bad/bad_path/verdict_cache) es TLS
-        # por hilo. initial-exec -> acceso directo (sin __tls_get_addr): el
-        # proxy es siempre LD_PRELOAD, asi que su bloque TLS es estatico.
-        # OJO: nunca dlopen()ear este .so (initial-exec + bloque grande
-        # excede el surplus de TLS estatico de glibc -> "cannot allocate
-        # memory in static TLS block").
-        '-ftls-model=initial-exec',
-        '-DNEO_SYSROOT="@0@"'.format(sysroot),
-        '-DNEO_BINDIR="@0@"'.format(ndir),
-    ],
+    c_args: proxy_cargs,
     link_args: ['-nostdlib'],
     install: true,
     install_dir: ndir,
@@ -97,7 +148,11 @@ test('e2e', find_program('bash'),
            nrld.full_path(),
            proxy.full_path(),
            meson.project_source_root(),
-           nrld_lim2.full_path()],
+           nrld_lim2.full_path(),
+           nrld_conf.full_path(),
+           nrld_conf_path,
+           nrld_nosys.full_path(),
+           nrld_nosys_root],
     timeout: 180)
 
 # Test TSan del scan strict del proxy: 8 hilos x 500 dlopen() concurrentes.

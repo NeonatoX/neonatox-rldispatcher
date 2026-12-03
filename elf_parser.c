@@ -132,7 +132,6 @@ int get_needed_names(const char *path, char names[][256], int max,
     char ehdr[64];
     char phdr_buf[16384];
     static char dyn_buf[65536];
-    static char str_buf[262144];
     static long needed_off[256];
 
     long fd = syscall2(SYS_open, (long)path, 0);
@@ -181,7 +180,8 @@ int get_needed_names(const char *path, char names[][256], int max,
             break;
         }
     }
-    if (nneed == 0 || strtab_vaddr == 0) { syscall1(SYS_close, fd); return nneed; }
+    if (strtab_vaddr == 0) { syscall1(SYS_close, fd); return -1; }
+    if (nneed == 0) { syscall1(SYS_close, fd); return 0; }
 
     unsigned long str_off = 0;
     int mapped = 0;
@@ -199,21 +199,30 @@ int get_needed_names(const char *path, char names[][256], int max,
     }
     syscall1(SYS_close, fd);
     if (!mapped) return -1;
-    if (strtab_sz > sizeof(str_buf)) strtab_sz = sizeof(str_buf);
+
+    /* Leer cada cadena POR OFFSET en vez de cachear todo .dynstr en un buffer
+       fijo. Antes habia un str_buf[262144] y .dynstr se truncaba: en binarios
+       grandes (Electron: .dynstr ~858 KB, todos los NEEDED por encima de
+       0x40000) no se parseaba NINGUN nombre y el guard decia "[OK]" en falso.
+       El tamano de .dynstr es arbitrario, asi que la unica cota segura es
+       leer la ventana concreta de cada NEEDED/SONAME. */
     fd = syscall2(SYS_open, (long)path, 0);
     if (fd < 0) return -1;
-    if (read_at(fd, str_off, str_buf, strtab_sz) < (long)strtab_sz) { syscall1(SYS_close, fd); return -1; }
-    syscall1(SYS_close, fd);
 
     int count = 0;
     for (int i = 0; i < nneed && count < max; i++) {
         long o = needed_off[i];
         if (o < 0 || o >= (long)strtab_sz) continue;
-        char *sn = str_buf + o;
-        if (!sn[0]) continue;
+        unsigned long left = strtab_sz - (unsigned long)o;
+        unsigned long want = left < 255 ? left : 255;
+        char nm[256];
+        long got = read_at(fd, str_off + (unsigned long)o, nm, want);
+        if (got <= 0) continue;
+        nm[got] = '\0';
+        if (!nm[0]) continue;
         int slen = 0;
-        while (sn[slen] && slen < 255) slen++;
-        for (int c = 0; c < slen; c++) names[count][c] = sn[c];
+        while (slen < 255 && nm[slen]) slen++;
+        for (int c = 0; c < slen; c++) names[count][c] = nm[c];
         names[count][slen] = '\0';
         if (offs) offs[count] = (long)(str_off + (unsigned long)o);
         count++;
@@ -221,12 +230,19 @@ int get_needed_names(const char *path, char names[][256], int max,
     if (self_soname) {
         self_soname[0] = '\0';
         if (soname_idx >= 0 && soname_idx < (long)strtab_sz) {
-            char *sn = str_buf + soname_idx;
-            int j = 0;
-            while (j < 255 && sn[j]) { self_soname[j] = sn[j]; j++; }
-            self_soname[j] = '\0';
+            unsigned long left = strtab_sz - (unsigned long)soname_idx;
+            unsigned long want = left < 255 ? left : 255;
+            char nm[256];
+            long got = read_at(fd, str_off + (unsigned long)soname_idx, nm, want);
+            if (got > 0) {
+                nm[got] = '\0';
+                int j = 0;
+                while (j < 255 && nm[j]) { self_soname[j] = nm[j]; j++; }
+                self_soname[j] = '\0';
+            }
         }
     }
+    syscall1(SYS_close, fd);
     return count;
 }
 
